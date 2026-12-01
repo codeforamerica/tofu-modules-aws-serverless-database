@@ -121,6 +121,38 @@ elif [ "$ENGINE" = "postgresql" ]; then
     # DROP OWNED would delete the role's tables instead of leaving them
     # with a stuck role — a stuck role is the safer failure mode.
     run_sql "$DB" "REASSIGN OWNED BY \"$USERNAME\" TO root;"
+
+    # REASSIGN OWNED leaves the role's own default privileges (e.g. those
+    # granted to db_users), and DROP USER fails while any remain. Revoke each
+    # grantee's entry; a schema-level entry with nothing left is removed.
+    run_sql "$DB" "DO \$\$
+DECLARE
+  d record;
+BEGIN
+  FOR d IN
+    SELECT n.nspname, a.defaclobjtype, g.grantee
+    FROM pg_default_acl a
+    LEFT JOIN pg_namespace n ON n.oid = a.defaclnamespace
+    CROSS JOIN LATERAL aclexplode(a.defaclacl) g
+    WHERE a.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = '$USERNAME')
+      AND g.grantee <> a.defaclrole
+  LOOP
+    EXECUTE format(
+      'ALTER DEFAULT PRIVILEGES FOR ROLE %I %s REVOKE ALL PRIVILEGES ON %s FROM %s',
+      '$USERNAME',
+      CASE WHEN d.nspname IS NULL THEN '' ELSE format('IN SCHEMA %I', d.nspname) END,
+      CASE d.defaclobjtype
+        WHEN 'r' THEN 'TABLES'
+        WHEN 'S' THEN 'SEQUENCES'
+        WHEN 'f' THEN 'FUNCTIONS'
+        WHEN 'T' THEN 'TYPES'
+        WHEN 'n' THEN 'SCHEMAS'
+      END,
+      CASE WHEN d.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(d.grantee)) END
+    );
+  END LOOP;
+END\$\$;"
+
     run_sql "$DB" "REVOKE CONNECT ON DATABASE \"$DB\" FROM \"$USERNAME\";"
     run_sql "$DB" "REVOKE USAGE ON SCHEMA public FROM \"$USERNAME\";"
     run_sql "$DB" "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM \"$USERNAME\";"
@@ -130,4 +162,9 @@ elif [ "$ENGINE" = "postgresql" ]; then
   done
 
   run_sql "postgres" "DROP USER IF EXISTS \"$USERNAME\";"
+
+  # If the drop failed (run_sql only logs it), root still holds the
+  # membership granted above. Give it back, or root inherits rds_iam once the
+  # role is recreated with it and loses Data API access.
+  run_sql "postgres" "DO \$\$BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '$USERNAME') THEN REVOKE \"$USERNAME\" FROM root; END IF; END\$\$;"
 fi
