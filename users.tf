@@ -55,6 +55,7 @@ resource "null_resource" "iam_db_user" {
   provisioner "local-exec" {
     when = destroy
     command = templatefile("${path.module}/templates/iam-user-destroy.sh.tftpl", {
+      run_sql_lib         = file("${path.module}/files/run-sql.sh")
       username            = self.triggers.username
       cluster_arn         = self.triggers.cluster_arn
       secret_arn          = self.triggers.secret_arn
@@ -140,8 +141,15 @@ resource "null_resource" "db_user" {
       each.value.statement_timeout == null &&
       each.value.connection_limit == null
       ) ? {} : {
-      schemas                       = join(",", each.value.schemas)
-      default_privileges_for_roles  = join(",", local.db_users_write_roles[each.key])
+      schemas                      = join(",", each.value.schemas)
+      default_privileges_for_roles = join(",", local.db_users_write_roles[each.key])
+      # Replace this user whenever one of its write roles is replaced. The
+      # recreated role is a new role with none of the default privileges
+      # granted for the old one, and destroying the user first revokes the
+      # old role's default privileges so it can be dropped.
+      write_role_ids = join(",", [
+        for role in local.db_users_write_roles[each.key] : null_resource.iam_db_user[role].id
+      ])
       default_transaction_read_only = each.value.default_transaction_read_only == null ? "" : (each.value.default_transaction_read_only ? "on" : "off")
       statement_timeout             = each.value.statement_timeout == null ? "" : tostring(each.value.statement_timeout)
       connection_limit              = each.value.connection_limit == null ? "" : tostring(each.value.connection_limit)
@@ -150,6 +158,8 @@ resource "null_resource" "db_user" {
 
   provisioner "local-exec" {
     command = templatefile("${path.module}/templates/db-user-create.sh.tftpl", {
+      run_sql_lib                      = file("${path.module}/files/run-sql.sh")
+      revoke_database_privileges_lib   = file("${path.module}/files/revoke-database-privileges.sh")
       username                         = self.triggers.username
       cluster_arn                      = self.triggers.cluster_arn
       secret_arn                       = self.triggers.secret_arn
@@ -169,6 +179,8 @@ resource "null_resource" "db_user" {
   provisioner "local-exec" {
     when = destroy
     command = templatefile("${path.module}/templates/db-user-destroy.sh.tftpl", {
+      run_sql_lib                      = file("${path.module}/files/run-sql.sh")
+      revoke_database_privileges_lib   = file("${path.module}/files/revoke-database-privileges.sh")
       username                         = self.triggers.username
       cluster_arn                      = self.triggers.cluster_arn
       secret_arn                       = self.triggers.secret_arn

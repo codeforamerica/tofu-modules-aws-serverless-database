@@ -1,6 +1,6 @@
 # AWS Serverless Database Module
 
-[![Main Checks][badge-checks]][code-checks] [![GitHub Release][badge-release]][latest-release]
+[![GitHub Release][badge-release]][latest-release]
 
 This module launches an [Aurora Serverless v2][aurora-serverless] database
 cluster. Aurora serverless clusters measure capacity in [ACUs] (Aurora Capacity
@@ -485,14 +485,14 @@ db_users = {
 }
 ```
 
-| Name                          | Description                                                                                       | Engine       | Type           | Default      | Required |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------- | ------------ | -------------- | ------------ | -------- |
-| databases                     | List of databases to grant the user access to.                                                      | all          | `list(string)` | n/a          | yes      |
-| privileges                    | Privileges to grant on the databases for the user. The only valid value is `"readonly"`.            | all          | `string`       | `"readonly"` | no       |
-| schemas                        | Schemas (within each database) to grant the user access to.                                         | postgresql   | `list(string)` | `["public"]` | no       |
-| default_transaction_read_only | Whether the user's sessions default to read-only transactions.                                      | postgresql   | `bool`         | `null`       | no       |
-| statement_timeout              | Milliseconds before a query run by the user is cancelled.                                           | postgresql   | `number`       | `null`       | no       |
-| connection_limit                | Maximum concurrent connections for the user, or `-1` for unlimited.                                 | postgresql   | `number`       | `null`       | no       |
+| Name                          | Description                                                                              | Engine     | Type           | Default      | Required |
+| ----------------------------- | ---------------------------------------------------------------------------------------- | ---------- | -------------- | ------------ | -------- |
+| databases                     | List of databases to grant the user access to.                                           | all        | `list(string)` | n/a          | yes      |
+| privileges                    | Privileges to grant on the databases for the user. The only valid value is `"readonly"`. | all        | `string`       | `"readonly"` | no       |
+| schemas                       | Schemas (within each database) to grant the user access to.                              | postgresql | `list(string)` | `["public"]` | no       |
+| default_transaction_read_only | Whether the user's sessions default to read-only transactions.                           | postgresql | `bool`         | `null`       | no       |
+| statement_timeout             | Milliseconds before a query run by the user is cancelled.                                | postgresql | `number`       | `null`       | no       |
+| connection_limit              | Maximum concurrent connections for the user, or `-1` for unlimited.                      | postgresql | `number`       | `null`       | no       |
 
 ### iam_db_users
 
@@ -721,23 +721,22 @@ module "database" {
 | security_group_id        | ID of the security group attached to the database cluster.                                                                                                    | `string`      |
 
 [acus]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html#aurora-serverless-v2.how-it-works.capacity
+[aurora-global-database]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database.html
 [aurora-serverless]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.html
 [aws-backup]: https://docs.aws.amazon.com/aws-backup/latest/devguide/whatisbackup.html
 [apps]: #apps
 [aws_fargate_service]: https://github.com/codeforamerica/tofu-modules-aws-fargate-service
 [backup_schedules]: #backup_schedules
-[badge-checks]: https://github.com/codeforamerica/tofu-modules-aws-serverless-database/actions/workflows/main.yaml/badge.svg
 [badge-release]: https://img.shields.io/github/v/release/codeforamerica/tofu-modules-aws-serverless-database?logo=github&label=Latest%20Release
-[code-checks]: https://github.com/codeforamerica/tofu-modules-aws-serverless-database/actions/workflows/main.yaml
 [cluster_parameters]: #cluster_parameters
 [data-api]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/data-api.html
 [db_users]: #db_users
 [enable_pgaudit]: #enable_pgaudit
 [enforce_ssl]: #enforce_ssl
 [iam-auth]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/UsingWithRDS.IAMDBAuth.html
-[aurora-global-database]: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database.html
-[lattice_share]: #lattice_share
+[iam_db_users]: #iam_db_users
 [latest-release]: https://github.com/codeforamerica/tofu-modules-aws-serverless-database/releases/latest
+[lattice_share]: #lattice_share
 [parameter-groups]: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/parameter-groups-overview.html
 [org-sharing]: https://docs.aws.amazon.com/ram/latest/userguide/getting-started-sharing.html#getting-started-sharing-orgs
 [ram]: https://docs.aws.amazon.com/ram/latest/userguide/what-is.html

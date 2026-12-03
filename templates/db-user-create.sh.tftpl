@@ -27,8 +27,12 @@ CONNECTION_LIMIT="${connection_limit}"
 # Disable the AWS pager.
 export AWS_PAGER=""
 
+${run_sql_lib}
+
 #######################################
-# Run a SQL statement against the database using the RDS Data API.
+# Run a SQL statement against the database using the RDS Data API (see
+# run_sql_with_retry). The statement may contain a password, so it's never
+# logged.
 #
 # Globals:
 #   CLUSTER_ARN
@@ -44,34 +48,74 @@ export AWS_PAGER=""
 #   0 if the statement succeeds, 1 otherwise.
 #######################################
 run_sql() {
-  local database="$1"
-  local sql="$2"
-  local output_response="$${3:-false}"
-
-  # Capture output and error
-  local output
-  if ! output=$(
-    aws rds-data execute-statement \
-      --region        "$REGION" \
-      --resource-arn  "$CLUSTER_ARN" \
-      --secret-arn    "$SECRET_ARN" \
-      --database      "$database" \
-      --sql           "$sql" \
-      --output        json 2>&1
-  ); then
-    echo "Error running SQL against database \"$database\": (statement redacted; may contain sensitive information)"
-    echo "AWS CLI output:"
-    echo "$output"
-    return 1
-  fi
-
-  # On success, print the JSON output only if output_response is true. This
-  # allows callers to capture the output if needed, but we don't want to print
-  # it by default.
-  if [ "$output_response" = true ]; then
-    echo "$output"
-  fi
+  run_sql_with_retry "$@"
 }
+
+#######################################
+# Grant the user read access to one database: CONNECT, then USAGE and SELECT
+# on every configured schema's tables and sequences, plus default privileges
+# so it can read tables root or a write role creates later. Runs as a single
+# DO block, so it's one transaction.
+#
+# root has no privileges on objects a write role owns (or on the database
+# and its public schema, if a write role owns the database), and ALTER
+# DEFAULT PRIVILEGES FOR ROLE requires the target role's privileges. root
+# borrows membership in each write role and gives it back in the same
+# transaction, so the membership is never committed. A committed membership
+# in a role holding rds_iam would lock root out of the Data API. If anything
+# fails, the whole block rolls back, membership included.
+#
+# A missing schema or write role is an error here: it's a misconfiguration.
+#
+# Globals:
+#   DEFAULT_PRIVILEGES_FOR_ROLES_CSV
+#   SCHEMAS_CSV
+#   USERNAME
+# Arguments:
+#   Database to run the statement against.
+# Outputs:
+#   What's being granted, and the SQL error message if the statement fails.
+# Returns:
+#   0 if the statement succeeds, 1 otherwise.
+#######################################
+grant_database_privileges() {
+  local database="$1"
+
+  # The statement holds no secrets, so log enough to find a failing role or
+  # schema; run_sql redacts the statement itself.
+  echo "Granting $USERNAME SELECT privileges on database $database (schemas: [$SCHEMAS_CSV]; write roles: [$DEFAULT_PRIVILEGES_FOR_ROLES_CSV])..."
+
+  run_sql "$database" "DO \$\$
+DECLARE
+  u text := '$USERNAME';
+  roles text[] := string_to_array('$DEFAULT_PRIVILEGES_FOR_ROLES_CSV', ',');
+  r text;
+  s text;
+  t text;
+BEGIN
+  FOREACH r IN ARRAY roles LOOP
+    EXECUTE format('GRANT %I TO CURRENT_USER', r);
+  END LOOP;
+
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), u);
+  FOREACH s IN ARRAY string_to_array('$SCHEMAS_CSV', ',') LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, u);
+    FOREACH t IN ARRAY ARRAY['TABLES', 'SEQUENCES'] LOOP
+      EXECUTE format('GRANT SELECT ON ALL %s IN SCHEMA %I TO %I', t, s, u);
+      EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT ON %s TO %I', s, t, u);
+      FOREACH r IN ARRAY roles LOOP
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON %s TO %I', r, s, t, u);
+      END LOOP;
+    END LOOP;
+  END LOOP;
+
+  FOREACH r IN ARRAY roles LOOP
+    EXECUTE format('REVOKE %I FROM CURRENT_USER', r);
+  END LOOP;
+END\$\$;"
+}
+
+${revoke_database_privileges_lib}
 
 # Fetch the current password from Secrets Manager.
 PASSWORD=$(
@@ -153,26 +197,9 @@ elif [ "$ENGINE" = "postgresql" ]; then
   )
 
   IFS=',' read -ra DBS <<< "$DATABASES_CSV"
-  IFS=',' read -ra SCHEMAS <<< "$SCHEMAS_CSV"
-  IFS=',' read -ra DEFAULT_PRIVILEGE_ROLES <<< "$DEFAULT_PRIVILEGES_FOR_ROLES_CSV"
 
   for DB in "$${DBS[@]}"; do
-    echo "Granting $USERNAME SELECT privileges on database $DB..."
-    run_sql "$DB" "GRANT CONNECT ON DATABASE \"$DB\" TO \"$USERNAME\";"
-    for SCHEMA in "$${SCHEMAS[@]}"; do
-      run_sql "$DB" "GRANT USAGE ON SCHEMA \"$SCHEMA\" TO \"$USERNAME\";"
-      run_sql "$DB" "GRANT SELECT ON ALL TABLES IN SCHEMA \"$SCHEMA\" TO \"$USERNAME\";"
-      run_sql "$DB" "GRANT SELECT ON ALL SEQUENCES IN SCHEMA \"$SCHEMA\" TO \"$USERNAME\";"
-      # Covers tables the root user creates later. Tables created by one of
-      # default_privileges_for_roles below need their own grantor-scoped grant.
-      run_sql "$DB" "ALTER DEFAULT PRIVILEGES IN SCHEMA \"$SCHEMA\" GRANT SELECT ON TABLES TO \"$USERNAME\";"
-      run_sql "$DB" "ALTER DEFAULT PRIVILEGES IN SCHEMA \"$SCHEMA\" GRANT SELECT ON SEQUENCES TO \"$USERNAME\";"
-
-      for ROLE in "$${DEFAULT_PRIVILEGE_ROLES[@]}"; do
-        run_sql "$DB" "ALTER DEFAULT PRIVILEGES FOR ROLE \"$ROLE\" IN SCHEMA \"$SCHEMA\" GRANT SELECT ON TABLES TO \"$USERNAME\";"
-        run_sql "$DB" "ALTER DEFAULT PRIVILEGES FOR ROLE \"$ROLE\" IN SCHEMA \"$SCHEMA\" GRANT SELECT ON SEQUENCES TO \"$USERNAME\";"
-      done
-    done
+    grant_database_privileges "$DB"
   done
 
   # Make sure the user doesn't have access to any other databases.
@@ -187,18 +214,7 @@ elif [ "$ENGINE" = "postgresql" ]; then
 
     if ! $in_dbs; then
       echo "Revoking $USERNAME privileges from database $DB..."
-      run_sql "$DB" "REVOKE CONNECT ON DATABASE \"$DB\" FROM \"$USERNAME\";"
-      for SCHEMA in "$${SCHEMAS[@]}"; do
-        run_sql "$DB" "REVOKE USAGE ON SCHEMA \"$SCHEMA\" FROM \"$USERNAME\";"
-        run_sql "$DB" "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA \"$SCHEMA\" FROM \"$USERNAME\";"
-        run_sql "$DB" "REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA \"$SCHEMA\" FROM \"$USERNAME\";"
-        run_sql "$DB" "ALTER DEFAULT PRIVILEGES IN SCHEMA \"$SCHEMA\" REVOKE ALL PRIVILEGES ON TABLES FROM \"$USERNAME\";"
-        run_sql "$DB" "ALTER DEFAULT PRIVILEGES IN SCHEMA \"$SCHEMA\" REVOKE ALL PRIVILEGES ON SEQUENCES FROM \"$USERNAME\";"
-        for ROLE in "$${DEFAULT_PRIVILEGE_ROLES[@]}"; do
-          run_sql "$DB" "ALTER DEFAULT PRIVILEGES FOR ROLE \"$ROLE\" IN SCHEMA \"$SCHEMA\" REVOKE ALL PRIVILEGES ON TABLES FROM \"$USERNAME\";"
-          run_sql "$DB" "ALTER DEFAULT PRIVILEGES FOR ROLE \"$ROLE\" IN SCHEMA \"$SCHEMA\" REVOKE ALL PRIVILEGES ON SEQUENCES FROM \"$USERNAME\";"
-        done
-      done
+      revoke_database_privileges "$DB"
     fi
   done
 
@@ -206,7 +222,13 @@ elif [ "$ENGINE" = "postgresql" ]; then
   run_sql "postgres" "ALTER USER \"$USERNAME\" WITH NOCREATEDB;"
 
   # Role-level settings, each independently optional.
-  [ -n "$DEFAULT_TRANSACTION_READ_ONLY" ] && run_sql "postgres" "ALTER ROLE \"$USERNAME\" SET default_transaction_read_only = $DEFAULT_TRANSACTION_READ_ONLY;"
-  [ -n "$STATEMENT_TIMEOUT" ] && run_sql "postgres" "ALTER ROLE \"$USERNAME\" SET statement_timeout = '$STATEMENT_TIMEOUT';"
-  [ -n "$CONNECTION_LIMIT" ] && run_sql "postgres" "ALTER ROLE \"$USERNAME\" CONNECTION LIMIT $CONNECTION_LIMIT;"
+  if [ -n "$DEFAULT_TRANSACTION_READ_ONLY" ]; then
+    run_sql "postgres" "ALTER ROLE \"$USERNAME\" SET default_transaction_read_only = $DEFAULT_TRANSACTION_READ_ONLY;"
+  fi
+  if [ -n "$STATEMENT_TIMEOUT" ]; then
+    run_sql "postgres" "ALTER ROLE \"$USERNAME\" SET statement_timeout = '$STATEMENT_TIMEOUT';"
+  fi
+  if [ -n "$CONNECTION_LIMIT" ]; then
+    run_sql "postgres" "ALTER ROLE \"$USERNAME\" CONNECTION LIMIT $CONNECTION_LIMIT;"
+  fi
 fi

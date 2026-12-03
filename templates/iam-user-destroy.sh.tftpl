@@ -15,10 +15,13 @@ USERNAME="${username}"
 MANAGE_DATABASES="${manage_databases}"
 OWNED_DATABASES_CSV="${owned_databases_csv}"
 
+${run_sql_lib}
+
 #######################################
-# Run a SQL statement against the database using the RDS Data API. If the
-# statement fails, we log a warning and continue as the database cluster
-# may already be deleted.
+# Run a SQL statement against the database using the RDS Data API (see
+# run_sql_with_retry). If the statement still fails after retries, we log a
+# warning and continue as the database cluster may already be deleted. These
+# statements hold no secrets, so they're logged on failure.
 #
 # Globals:
 #   CLUSTER_ARN
@@ -34,35 +37,10 @@ OWNED_DATABASES_CSV="${owned_databases_csv}"
 #   0 in all cases (failures are logged but we do not exit).
 #######################################
 run_sql() {
-  local database="$1"
-  local sql="$2"
-  local output_response="$${3:-false}"
-
-  # Capture output and error
-  local output
-  if ! output=$(
-    aws rds-data execute-statement \
-      --region        "$REGION" \
-      --resource-arn  "$CLUSTER_ARN" \
-      --secret-arn    "$SECRET_ARN" \
-      --database      "$database" \
-      --sql           "$sql" \
-      --output        json 2>&1
-  ); then
-    echo "Error running SQL against database \"$database\":" >&2
-    echo "$sql" >&2
-    echo "AWS CLI output:" >&2
-    echo "$output" >&2
+  if ! SQL_REDACT=false run_sql_with_retry "$@"; then
     echo "Warning: SQL failed (cluster may already be gone), continuing." >&2
-    return 0
   fi
-
-  # On success, print the JSON output only if output_response is true. This
-  # allows callers to capture the output if needed, but we don't want to print
-  # it by default.
-  if [ "$output_response" = true ]; then
-    echo "$output"
-  fi
+  return 0
 }
 
 # Wait for the Data API to become reachable (up to 3 minutes). Doesn't use
@@ -121,6 +99,38 @@ elif [ "$ENGINE" = "postgresql" ]; then
     # DROP OWNED would delete the role's tables instead of leaving them
     # with a stuck role — a stuck role is the safer failure mode.
     run_sql "$DB" "REASSIGN OWNED BY \"$USERNAME\" TO root;"
+
+    # REASSIGN OWNED leaves the role's own default privileges (e.g. those
+    # granted to db_users), and DROP USER fails while any remain. Revoke each
+    # grantee's entry; a schema-level entry with nothing left is removed.
+    run_sql "$DB" "DO \$\$
+DECLARE
+  d record;
+BEGIN
+  FOR d IN
+    SELECT n.nspname, a.defaclobjtype, g.grantee
+    FROM pg_default_acl a
+    LEFT JOIN pg_namespace n ON n.oid = a.defaclnamespace
+    CROSS JOIN LATERAL aclexplode(a.defaclacl) g
+    WHERE a.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = '$USERNAME')
+      AND g.grantee <> a.defaclrole
+  LOOP
+    EXECUTE format(
+      'ALTER DEFAULT PRIVILEGES FOR ROLE %I %s REVOKE ALL PRIVILEGES ON %s FROM %s',
+      '$USERNAME',
+      CASE WHEN d.nspname IS NULL THEN '' ELSE format('IN SCHEMA %I', d.nspname) END,
+      CASE d.defaclobjtype
+        WHEN 'r' THEN 'TABLES'
+        WHEN 'S' THEN 'SEQUENCES'
+        WHEN 'f' THEN 'FUNCTIONS'
+        WHEN 'T' THEN 'TYPES'
+        WHEN 'n' THEN 'SCHEMAS'
+      END,
+      CASE WHEN d.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(d.grantee)) END
+    );
+  END LOOP;
+END\$\$;"
+
     run_sql "$DB" "REVOKE CONNECT ON DATABASE \"$DB\" FROM \"$USERNAME\";"
     run_sql "$DB" "REVOKE USAGE ON SCHEMA public FROM \"$USERNAME\";"
     run_sql "$DB" "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM \"$USERNAME\";"
@@ -130,4 +140,9 @@ elif [ "$ENGINE" = "postgresql" ]; then
   done
 
   run_sql "postgres" "DROP USER IF EXISTS \"$USERNAME\";"
+
+  # If the drop failed (run_sql only logs it), root still holds the
+  # membership granted above. Give it back, or root inherits rds_iam once the
+  # role is recreated with it and loses Data API access.
+  run_sql "postgres" "DO \$\$BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '$USERNAME') THEN REVOKE \"$USERNAME\" FROM root; END IF; END\$\$;"
 fi
