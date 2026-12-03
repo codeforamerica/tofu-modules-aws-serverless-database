@@ -55,6 +55,7 @@ resource "null_resource" "iam_db_user" {
   provisioner "local-exec" {
     when = destroy
     command = templatefile("${path.module}/templates/iam-user-destroy.sh.tftpl", {
+      run_sql_lib         = file("${path.module}/files/run-sql.sh")
       username            = self.triggers.username
       cluster_arn         = self.triggers.cluster_arn
       secret_arn          = self.triggers.secret_arn
@@ -157,6 +158,8 @@ resource "null_resource" "db_user" {
 
   provisioner "local-exec" {
     command = templatefile("${path.module}/templates/db-user-create.sh.tftpl", {
+      run_sql_lib                      = file("${path.module}/files/run-sql.sh")
+      revoke_database_privileges_lib   = file("${path.module}/files/revoke-database-privileges.sh")
       username                         = self.triggers.username
       cluster_arn                      = self.triggers.cluster_arn
       secret_arn                       = self.triggers.secret_arn
@@ -176,6 +179,8 @@ resource "null_resource" "db_user" {
   provisioner "local-exec" {
     when = destroy
     command = templatefile("${path.module}/templates/db-user-destroy.sh.tftpl", {
+      run_sql_lib                      = file("${path.module}/files/run-sql.sh")
+      revoke_database_privileges_lib   = file("${path.module}/files/revoke-database-privileges.sh")
       username                         = self.triggers.username
       cluster_arn                      = self.triggers.cluster_arn
       secret_arn                       = self.triggers.secret_arn

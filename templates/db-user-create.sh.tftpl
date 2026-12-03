@@ -27,8 +27,12 @@ CONNECTION_LIMIT="${connection_limit}"
 # Disable the AWS pager.
 export AWS_PAGER=""
 
+${run_sql_lib}
+
 #######################################
-# Run a SQL statement against the database using the RDS Data API.
+# Run a SQL statement against the database using the RDS Data API (see
+# run_sql_with_retry). The statement may contain a password, so it's never
+# logged.
 #
 # Globals:
 #   CLUSTER_ARN
@@ -44,44 +48,7 @@ export AWS_PAGER=""
 #   0 if the statement succeeds, 1 otherwise.
 #######################################
 run_sql() {
-  local database="$1"
-  local sql="$2"
-  local output_response="$${3:-false}"
-
-  # Retry on errors from concurrent catalog updates. db_users apply in
-  # parallel and update the same pg_default_acl rows (root's, and each write
-  # role's), so one can lose the race with "tuple concurrently updated", or a
-  # duplicate key when both insert the same row. A failed statement rolled
-  # back, so it's safe to run again.
-  local output
-  local attempt
-  for attempt in {1..5}; do
-    if output=$(
-      aws rds-data execute-statement \
-        --region        "$REGION" \
-        --resource-arn  "$CLUSTER_ARN" \
-        --secret-arn    "$SECRET_ARN" \
-        --database      "$database" \
-        --sql           "$sql" \
-        --output        json 2>&1
-    ); then
-      # On success, print the JSON output only if output_response is true. This
-      # allows callers to capture the output if needed, but we don't want to
-      # print it by default.
-      if [ "$output_response" = true ]; then
-        echo "$output"
-      fi
-      return 0
-    fi
-
-    grep -qE "tuple concurrently updated|duplicate key value violates unique constraint \"pg_default_acl" <<< "$output" || break
-    sleep "$attempt"
-  done
-
-  echo "Error running SQL against database \"$database\": (statement redacted; may contain sensitive information)"
-  echo "AWS CLI output:"
-  echo "$output"
-  return 1
+  run_sql_with_retry "$@"
 }
 
 #######################################
@@ -148,96 +115,7 @@ BEGIN
 END\$\$;"
 }
 
-#######################################
-# Revoke whatever the user holds in one database, as a single DO block (one
-# transaction, borrowing write roles the same way as
-# grant_database_privileges). Keep in sync with the same function in
-# db-user-destroy.sh.tftpl.
-#
-# Only objects the user actually has privileges on are touched. A blanket
-# REVOKE ... ON ALL TABLES fails on any table root has no privileges on,
-# such as another app's tables on a shared cluster. Schemas and write roles
-# that don't exist are skipped: Postgres drops default privileges along with
-# their schema, and won't drop a role that still has any.
-#
-# Globals:
-#   DEFAULT_PRIVILEGES_FOR_ROLES_CSV
-#   SCHEMAS_CSV
-#   USERNAME
-# Arguments:
-#   Database to run the statement against.
-# Outputs:
-#   The SQL error message if the statement fails.
-# Returns:
-#   0 if the statement succeeds, 1 otherwise.
-#######################################
-revoke_database_privileges() {
-  local database="$1"
-
-  echo "Revoking $USERNAME privileges from database $database..."
-  run_sql "$database" "DO \$\$
-DECLARE
-  u text := '$USERNAME';
-  uid oid := (SELECT oid FROM pg_roles WHERE rolname = '$USERNAME');
-  roles text[] := ARRAY(
-    SELECT rolname FROM pg_roles
-    WHERE rolname = ANY(string_to_array('$DEFAULT_PRIVILEGES_FOR_ROLES_CSV', ','))
-  );
-  r text;
-  s text;
-  t text;
-  rel record;
-BEGIN
-  IF uid IS NULL THEN
-    RETURN;
-  END IF;
-
-  FOREACH r IN ARRAY roles LOOP
-    EXECUTE format('GRANT %I TO CURRENT_USER', r);
-  END LOOP;
-
-  IF EXISTS (
-    SELECT FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
-    WHERE d.datname = current_database() AND a.grantee = uid
-  ) THEN
-    EXECUTE format('REVOKE ALL PRIVILEGES ON DATABASE %I FROM %I', current_database(), u);
-  END IF;
-
-  FOREACH s IN ARRAY string_to_array('$SCHEMAS_CSV', ',') LOOP
-    CONTINUE WHEN NOT EXISTS (SELECT FROM pg_namespace WHERE nspname = s);
-
-    IF EXISTS (
-      SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
-      WHERE n.nspname = s AND a.grantee = uid
-    ) THEN
-      EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA %I FROM %I', s, u);
-    END IF;
-
-    FOR rel IN
-      SELECT DISTINCT c.oid::regclass AS name, c.relkind = 'S' AS is_sequence
-      FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-      WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = s)
-        AND a.grantee = uid
-    LOOP
-      EXECUTE format(
-        'REVOKE ALL PRIVILEGES ON %s %s FROM %I',
-        CASE WHEN rel.is_sequence THEN 'SEQUENCE' ELSE 'TABLE' END, rel.name, u
-      );
-    END LOOP;
-
-    FOREACH t IN ARRAY ARRAY['TABLES', 'SEQUENCES'] LOOP
-      EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL PRIVILEGES ON %s FROM %I', s, t, u);
-      FOREACH r IN ARRAY roles LOOP
-        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL PRIVILEGES ON %s FROM %I', r, s, t, u);
-      END LOOP;
-    END LOOP;
-  END LOOP;
-
-  FOREACH r IN ARRAY roles LOOP
-    EXECUTE format('REVOKE %I FROM CURRENT_USER', r);
-  END LOOP;
-END\$\$;"
-}
+${revoke_database_privileges_lib}
 
 # Fetch the current password from Secrets Manager.
 PASSWORD=$(
@@ -335,6 +213,7 @@ elif [ "$ENGINE" = "postgresql" ]; then
     done
 
     if ! $in_dbs; then
+      echo "Revoking $USERNAME privileges from database $DB..."
       revoke_database_privileges "$DB"
     fi
   done

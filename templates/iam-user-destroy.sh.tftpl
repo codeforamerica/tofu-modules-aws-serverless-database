@@ -15,10 +15,13 @@ USERNAME="${username}"
 MANAGE_DATABASES="${manage_databases}"
 OWNED_DATABASES_CSV="${owned_databases_csv}"
 
+${run_sql_lib}
+
 #######################################
-# Run a SQL statement against the database using the RDS Data API. If the
-# statement fails, we log a warning and continue as the database cluster
-# may already be deleted.
+# Run a SQL statement against the database using the RDS Data API (see
+# run_sql_with_retry). If the statement still fails after retries, we log a
+# warning and continue as the database cluster may already be deleted. These
+# statements hold no secrets, so they're logged on failure.
 #
 # Globals:
 #   CLUSTER_ARN
@@ -34,35 +37,10 @@ OWNED_DATABASES_CSV="${owned_databases_csv}"
 #   0 in all cases (failures are logged but we do not exit).
 #######################################
 run_sql() {
-  local database="$1"
-  local sql="$2"
-  local output_response="$${3:-false}"
-
-  # Capture output and error
-  local output
-  if ! output=$(
-    aws rds-data execute-statement \
-      --region        "$REGION" \
-      --resource-arn  "$CLUSTER_ARN" \
-      --secret-arn    "$SECRET_ARN" \
-      --database      "$database" \
-      --sql           "$sql" \
-      --output        json 2>&1
-  ); then
-    echo "Error running SQL against database \"$database\":" >&2
-    echo "$sql" >&2
-    echo "AWS CLI output:" >&2
-    echo "$output" >&2
+  if ! SQL_REDACT=false run_sql_with_retry "$@"; then
     echo "Warning: SQL failed (cluster may already be gone), continuing." >&2
-    return 0
   fi
-
-  # On success, print the JSON output only if output_response is true. This
-  # allows callers to capture the output if needed, but we don't want to print
-  # it by default.
-  if [ "$output_response" = true ]; then
-    echo "$output"
-  fi
+  return 0
 }
 
 # Wait for the Data API to become reachable (up to 3 minutes). Doesn't use
