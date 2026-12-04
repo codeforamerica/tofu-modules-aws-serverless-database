@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.14.0 (2026-12-03)
+
+### Feat
+
+- harden read-only database users (DEV-417) (#56)
+- Allow sharing the cluster through VPC Lattice and AWS RAM. (#54)
+
+### Fix
+
+- Unable to grant `db_users` access to objects owned by `iam_db_users`. (DEV-431) (#57)
+
 ## 1.13.1 (2026-10-20)
 
 ### Fix
