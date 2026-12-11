@@ -48,9 +48,10 @@ module "database" {
 
   cluster_monitoring_interval = 60
 
-  apply_immediately         = var.apply_immediately
-  skip_final_snapshot       = var.skip_final_snapshot
-  final_snapshot_identifier = "${local.prefix}-final"
+  allow_major_version_upgrade = var.allow_major_version_upgrade
+  apply_immediately           = var.apply_immediately
+  skip_final_snapshot         = var.skip_final_snapshot
+  final_snapshot_identifier   = "${local.prefix}-final"
 
   serverlessv2_scaling_configuration = {
     min_capacity = var.min_capacity

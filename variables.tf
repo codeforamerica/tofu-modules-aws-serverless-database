@@ -1,3 +1,13 @@
+variable "allow_major_version_upgrade" {
+  type        = bool
+  description = <<-EOT
+    Whether to allow upgrading to a new major engine version, such as PostgreSQL
+    16 to 17. Required when `engine_version` changes major version. Major version
+    upgrades cause downtime.
+    EOT
+  default     = false
+}
+
 variable "apply_immediately" {
   type        = bool
   description = <<-EOT
